@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/runui/oci-mirror-proxy/internal/admin"
@@ -15,6 +17,8 @@ import (
 func newStatusCommand(stdout, stderr io.Writer) *cobra.Command {
 	cmd := leafCommand("status", "Show upstream health")
 	fs := cmd.Flags()
+	verbose := fs.Bool("verbose", false, "show transfer rates, probes and switches")
+	asJSON := fs.Bool("json", false, "print machine-readable upstream statistics")
 	configPath := fs.String("config", "", "deprecated compatibility flag; ignored")
 	socketFlag := fs.String("admin-socket", "", "admin socket path (default: configuration or per-user location)")
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
@@ -26,18 +30,73 @@ func newStatusCommand(stdout, stderr io.Writer) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if *asJSON {
+			return json.NewEncoder(stdout).Encode(st)
+		}
 		fmt.Fprintf(stdout, "listen: %s\n\n", st.Listen)
 		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "REGISTRY\tUPSTREAM\tSTATE\tBREAKER\tREQUESTS\tFAILURES\tLAST LATENCY")
+		fmt.Fprint(tw, "REGISTRY\tUPSTREAM\tSTATE\tBREAKER\tREQUESTS\tFAILURES\tLAST LATENCY")
+		if *verbose {
+			fmt.Fprint(tw, "\tSPEED\tEWMA\tACTIVE\tPROBES OK/TOTAL\tIN/OUT\tBAD RANGE")
+		}
+		fmt.Fprintln(tw)
 		for _, reg := range st.Registries {
 			for _, up := range reg.Upstreams {
 				state := "enabled"
 				if up.Disabled {
 					state = "disabled"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s",
 					reg.Alias, up.URL, state, up.Breaker, up.Requests, up.Failures, up.LastLatency)
+				if *verbose {
+					last, avg := "-", "-"
+					if !up.LastSampleAt.IsZero() {
+						last, avg = transferRate(up.LastDownloadBPS), transferRate(up.EWMADownloadBPS)
+					}
+					fmt.Fprintf(tw, "\t%s\t%s\t%d\t%d/%d\t%d/%d\t%d", last, avg, up.ActiveDownloads, up.ProbeSuccesses, up.ProbeAttempts, up.SwitchesIn, up.SwitchesOut, up.RangeRejections)
+				}
+				fmt.Fprintln(tw)
 			}
+		}
+		return tw.Flush()
+	}
+	return cmd
+}
+
+func transferRate(rate int64) string {
+	if rate >= 1<<20 {
+		return fmt.Sprintf("%.1f MiB/s", float64(rate)/(1<<20))
+	}
+	if rate >= 1024 {
+		return fmt.Sprintf("%.1f KiB/s", float64(rate)/1024)
+	}
+	return fmt.Sprintf("%d B/s", rate)
+}
+
+func newDownloadsCommand(stdout io.Writer) *cobra.Command {
+	cmd := leafCommand("downloads", "Show active blob downloads")
+	socket := cmd.Flags().String("admin-socket", "", "admin socket path")
+	asJSON := cmd.Flags().Bool("json", false, "print machine-readable download progress")
+	cmd.RunE = func(_ *cobra.Command, _ []string) error {
+		c, err := adminClient(*socket, "")
+		if err != nil {
+			return err
+		}
+		active, err := c.Downloads()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(stdout).Encode(active)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tREPOSITORY\tLAYER\tPROGRESS\tSPEED\tSTATE\tPROBES\tSWITCHES\tUPSTREAM")
+		for _, d := range active.Downloads {
+			progress := "-"
+			if d.Total > 0 {
+				progress = fmt.Sprintf("%.1f%%", 100*float64(d.Transferred)/float64(d.Total))
+			}
+			fmt.Fprintf(tw, "%d\t%s/%s\t%.12s\t%s\t%s\t%s\t%d\t%d\t%s\n", d.ID, d.Registry, d.Repository, strings.TrimPrefix(d.Digest, "sha256:"), progress, transferRate(d.Rate), d.State, d.Attempts, d.Switches, d.Upstream)
 		}
 		return tw.Flush()
 	}

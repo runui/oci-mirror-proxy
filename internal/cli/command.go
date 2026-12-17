@@ -74,7 +74,7 @@ func newRootCommand(ctx context.Context, stdout, stderr io.Writer) *cobra.Comman
 		_, err := fmt.Fprintln(stdout, version)
 		return err
 	}
-	root.AddCommand(upstream, remote, dockerd, server, v)
+	root.AddCommand(upstream, remote, dockerd, server, v, newDownloadsCommand(stdout))
 	return root
 }
 

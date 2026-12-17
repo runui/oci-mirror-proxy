@@ -15,14 +15,15 @@ func (Sequential) Execute(ctx context.Context, req Request, cands []Candidate) (
 	var failures []Failure
 	for _, c := range cands {
 		resp, err := runAttempt(ctx, req, c)
-		if err == nil && Acceptable(resp) {
+		if err == nil && req.accepts(resp) {
+			resp.Source = c
 			debug(ctx, "upstream selected", candidateAttrs(c)...)
 			return resp, nil
 		}
 		if errors.Is(err, ErrSkipped) {
 			continue
 		}
-		failures = append(failures, newFailure(c.ID(), resp, err))
+		failures = append(failures, req.failure(c.ID(), resp, err))
 		discard(resp)
 		if ctx.Err() != nil {
 			break // the caller has gone; trying more upstreams is pointless

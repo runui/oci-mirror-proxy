@@ -3,7 +3,6 @@ package scheduler
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,85 +12,60 @@ import (
 	"github.com/runui/oci-mirror-proxy/internal/ociapi"
 )
 
-// Adaptive retains the current stream until an alternate proves faster at the
-// exact downstream offset. It never changes routing for metadata or client ranges.
+// Adaptive owns whole blob transfers and their internal resumes. Client ranges
+// and metadata follow the base strategy without any sampling or reordering.
 type Adaptive struct {
-	Base              Strategy
-	Window            time.Duration
-	MinBytesPerSecond int64
-	ProbeTimeout      time.Duration
-	MaxSwitches       int
-	Logger            *slog.Logger
+	Base                Strategy
+	Window              time.Duration
+	MinBytesPerSecond   int64
+	ProbeTimeout        time.Duration
+	MaxSwitches         int // regular probe rounds per download, retained for compatibility
+	MaxParallel         int
+	ReprobeInterval     time.Duration
+	StallTimeout        time.Duration
+	PreferFastUpstreams bool
+	Slots               chan struct{} // shared by every registry and generation of a service
+	Logger              *slog.Logger
 }
 
 func (a Adaptive) Execute(ctx context.Context, req Request, cands []Candidate) (*Result, error) {
-	// Decide ownership before contacting an endpoint. Client ranges cannot be
-	// switched by Adaptive, and a lone candidate offers no alternate to probe.
-	if req.Kind == ociapi.KindBlob && req.Method == http.MethodGet && req.Header.Get("Range") == "" && len(cands) > 1 {
-		req.AllowBlobRedirect = false
-		DebugDelivery(ctx, "relay", "adaptive_ownership")
+	if req.Kind != ociapi.KindBlob || req.Method != http.MethodGet || (req.Header.Get("Range") != "" && req.Resume == nil) || len(cands) < 2 {
+		return a.Base.Execute(ctx, req, cands)
 	}
-	var selected string
-	tracked := make([]Candidate, len(cands))
-	for i, c := range cands {
-		tracked[i] = &trackedCandidate{Candidate: c}
+	if a.PreferFastUpstreams {
+		var failed string
+		if req.Resume != nil {
+			failed = req.Resume.FailedSource
+		}
+		cands = OrderCandidates(cands, failed, a.MinBytesPerSecond)
 	}
-	resp, err := a.Base.Execute(ctx, req, tracked)
-	if err != nil {
+	req.AllowBlobRedirect = false
+	DebugDelivery(ctx, "relay", "adaptive_ownership")
+	resp, err := a.Base.Execute(ctx, req, cands)
+	if err != nil || resp.Source == nil || resp.RedirectLocation() != "" || resp.Uncompressed || len(resp.Header.Values("Content-Encoding")) != 0 {
 		return resp, err
 	}
-	for _, c := range tracked {
-		t := c.(*trackedCandidate)
-		t.mu.Lock()
-		if t.response == resp {
-			selected = t.ID()
+	offset, total := int64(0), resp.ContentLength
+	if req.Resume != nil {
+		var ok bool
+		total, ok = req.Resume.ValidatedTotal(resp)
+		if !ok || total <= 0 {
+			return resp, nil
 		}
-		t.mu.Unlock()
-	}
-	if req.Kind != ociapi.KindBlob || req.Method != http.MethodGet || req.Header.Get("Range") != "" || resp.RedirectLocation() != "" || resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 || resp.Header.Get("Content-Encoding") != "" {
+		offset = req.Resume.Offset
+	} else if resp.StatusCode != http.StatusOK || total <= 0 {
 		return resp, nil
 	}
-	if len(cands) < 2 {
-		return resp, nil // no alternate exists; do not add a pump to a relay fallback
+	if logger, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok {
+		a.Logger = logger
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	resp.Body = &adaptiveBody{ctx: streamCtx, cancel: cancel, req: req, candidates: cands, policy: a, body: resp.Body, total: resp.ContentLength, current: selected, tried: map[string]bool{selected: true}, since: time.Now()}
+	b := &adaptiveBody{ctx: streamCtx, cancel: cancel, req: req, candidates: cands, policy: a, body: resp.Body, total: total, offset: offset, current: resp.Source.ID(), source: resp.Source}
+	if req.Download != nil {
+		b.history = &req.Download.probes
+	}
+	resp.Body = b
 	return resp, nil
-}
-
-// Hedged losers may still be exiting when Execute returns.
-type trackedCandidate struct {
-	Candidate
-	mu       sync.Mutex
-	response *Result
-}
-
-// Preserve endpoint identity when wrapping candidates so enabling adaptive
-// delivery does not remove the selected mirror URL from routing diagnostics.
-func (c *trackedCandidate) URL() string {
-	if endpoint, ok := c.Candidate.(interface{ URL() string }); ok {
-		return endpoint.URL()
-	}
-	return ""
-}
-
-func (c *trackedCandidate) Retain() {
-	if owner, ok := c.Candidate.(interface{ Retain() }); ok {
-		owner.Retain()
-	}
-}
-func (c *trackedCandidate) Release() {
-	if owner, ok := c.Candidate.(interface{ Release() }); ok {
-		owner.Release()
-	}
-}
-
-func (c *trackedCandidate) Attempt(ctx context.Context, req Request) (*Result, error) {
-	r, err := c.Candidate.Attempt(ctx, req)
-	c.mu.Lock()
-	c.response = r
-	c.mu.Unlock()
-	return r, err
 }
 
 type adaptiveBody struct {
@@ -102,13 +76,14 @@ type adaptiveBody struct {
 	policy                     Adaptive
 	body                       io.ReadCloser
 	total, offset, windowBytes int64
-	since                      time.Time
+	active                     time.Duration // only time spent waiting in Read counts towards a window
 	current                    string
-	tried                      map[string]bool
-	checks                     int
-	mu                         sync.Mutex // protects body against concurrent Close
+	source                     Candidate
+	history                    *probeHistory
+	round                      *probeRound
+	slowSince, lastWarning     time.Time
+	mu                         sync.Mutex // protects the borrowed buffer and launch against Close
 	closed                     bool
-	probe                      <-chan probeResult
 	pump                       *bodyPump
 	timer                      *time.Timer
 }
@@ -118,33 +93,23 @@ type readResult struct {
 	err error
 }
 
-// A pump reads into a borrowed caller buffer only on demand. Before abandoning
-// a read, Close/adopt must close the underlying body and join done: returning
-// while an old read still writes into that buffer would corrupt a new stream.
-// Downstream backpressure never creates unbounded prefetch or extra copies.
+// The pump borrows the caller's buffer only on demand. Close and adoption must
+// join done before allowing another stream or the caller to reuse that buffer.
 type bodyPump struct {
 	requests chan []byte
 	results  chan readResult
-	stop     chan struct{}
 	done     chan struct{}
 }
 
 func newBodyPump(body io.Reader) *bodyPump {
-	p := &bodyPump{requests: make(chan []byte), results: make(chan readResult), stop: make(chan struct{}), done: make(chan struct{})}
+	// One outstanding read at most. Its result must fit even when the reader
+	// has chosen a replacement and is waiting for this pump to exit.
+	p := &bodyPump{make(chan []byte), make(chan readResult, 1), make(chan struct{})}
 	go func() {
 		defer close(p.done)
-		for {
-			select {
-			case buf := <-p.requests:
-				n, err := body.Read(buf)
-				select {
-				case p.results <- readResult{n, err}:
-				case <-p.stop:
-					return
-				}
-			case <-p.stop:
-				return
-			}
+		for buf := range p.requests {
+			n, err := body.Read(buf)
+			p.results <- readResult{n, err}
 		}
 	}()
 	return p
@@ -154,79 +119,154 @@ func (b *adaptiveBody) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	for {
+		n, err, switched := b.read(p)
+		if !switched {
+			return n, err
+		}
+	}
+}
+
+func (b *adaptiveBody) read(p []byte) (int, error, bool) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return 0, io.ErrClosedPipe
+		return 0, io.ErrClosedPipe, false
 	}
 	if b.pump == nil {
 		b.pump = newBodyPump(b.body)
 	}
 	if b.timer == nil {
-		b.timer = time.NewTimer(max(time.Until(b.since.Add(b.policy.Window)), time.Millisecond))
+		delay := b.policy.Window
+		if b.policy.StallTimeout > 0 {
+			delay = min(delay, b.policy.StallTimeout)
+		}
+		b.timer = time.NewTimer(delay)
 	}
-	pump := b.pump
-	timer := b.timer
+	pump, timer := b.pump, b.timer
+	// The previous read completed before this call. Sending under mu keeps
+	// Close from closing requests between admission and the handoff.
+	pump.requests <- p
 	b.mu.Unlock()
-	select {
-	case pump.requests <- p:
-	case <-pump.stop:
-		<-pump.done
-		return 0, io.ErrClosedPipe
-	case <-b.ctx.Done():
-		_ = b.Close()
-		return 0, b.ctx.Err()
-	}
-	// The window timer survives successful reads. Resetting/stopping it for
-	// every TLS record adds hot-path work without changing the sampling window.
+	start := time.Now()
+	segment := start
 	for {
+		var results <-chan probeResult
+		var slot chan struct{}
+		if r := b.round; r != nil {
+			results = r.results
+			if r.ready() {
+				slot = b.policy.Slots
+			}
+		}
 		select {
 		case r := <-pump.results:
-			n := r.n
-			b.offset += int64(n)
-			b.windowBytes += int64(n)
-			return n, r.err
+			b.active += time.Since(segment)
+			b.offset += int64(r.n)
+			b.windowBytes += int64(r.n)
+			return r.n, r.err, false
 		case <-timer.C:
-			elapsed := time.Since(b.since)
-			rate := float64(b.windowBytes) / elapsed.Seconds()
-			if b.probe == nil && b.offset < b.total && b.checks < b.policy.MaxSwitches && rate < float64(b.policy.MinBytesPerSecond) {
-				b.checks++
-				b.startProbe(rate)
+			now := time.Now()
+			elapsed := b.active + now.Sub(segment)
+			stall := b.policy.StallTimeout
+			stalled := stall > 0 && now.Sub(start) >= stall
+			if elapsed >= b.policy.Window || stalled {
+				rate := float64(b.windowBytes) / elapsed.Seconds()
+				if stalled {
+					rate = 0
+				}
+				b.observe(now, rate, stalled)
+				b.active, b.windowBytes, segment, elapsed = 0, 0, now, 0
 			}
-			b.since, b.windowBytes = time.Now(), 0
-			timer.Reset(b.policy.Window)
-		case result := <-b.probe:
-			b.probe = nil
-			if b.adopt(result) {
-				b.since, b.windowBytes = time.Now(), 0
-				timer.Reset(b.policy.Window)
-				return b.Read(p)
+			delay := b.policy.Window - elapsed
+			if stall > 0 && !stalled {
+				delay = min(delay, stall-now.Sub(start))
 			}
-		case <-pump.stop:
-			<-pump.done
-			return 0, io.ErrClosedPipe
+			if stalled {
+				delay = min(delay, stall)
+			}
+			timer.Reset(delay)
+		case slot <- struct{}{}:
+			b.launch()
+			b.fill()
+		case result := <-results:
+			// The primary can recover while another source is sampling.
+			// Compare against the latest measured window and partial window.
+			if result.reason == "" {
+				current := b.round.rate
+				if b.windowBytes > 0 {
+					current = max(current, float64(b.windowBytes)/(b.active+time.Since(segment)).Seconds())
+				}
+				result.originalRate = current
+				if result.rate <= 1.25*current {
+					result.reason = "not_faster"
+				}
+			}
+			if b.receive(result) {
+				b.active, b.windowBytes = 0, 0
+				return 0, nil, true
+			}
 		case <-b.ctx.Done():
 			_ = b.Close()
-			return 0, b.ctx.Err()
+			return 0, b.ctx.Err(), false
 		}
 	}
 }
 
-func (b *adaptiveBody) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return nil
+func (b *adaptiveBody) observe(now time.Time, rate float64, stalled bool) {
+	if b.offset >= b.total {
+		return
 	}
-	b.closed = true
-	if b.pump != nil {
-		close(b.pump.stop)
+	if rate >= float64(b.policy.MinBytesPerSecond) {
+		b.slowSince = time.Time{}
+		if b.round != nil {
+			b.endRound()
+		}
+		b.report("downloading", rate)
+		return
 	}
+	if b.slowSince.IsZero() {
+		b.slowSince = now
+	}
+	if p := performance(b.source); p != nil {
+		p.Slow.Add(1)
+		if stalled || b.windowBytes == 0 {
+			p.sample(0, now)
+		}
+	}
+	if logger := b.policy.Logger; logger != nil {
+		logger.Debug("slow blob detected", "upstream", b.current, "offset", b.offset, "bytes_per_second", int64(rate), "stalled", stalled)
+		if now.Sub(b.slowSince) >= 2*time.Minute && now.Sub(b.lastWarning) >= 2*time.Minute {
+			logger.Warn("blob download remains slow", "upstream", b.current, "bytes_per_second", int64(rate), "duration", now.Sub(b.slowSince))
+			b.lastWarning = now
+		}
+	}
+	if b.round == nil {
+		b.startProbe(rate)
+	}
+	if b.round != nil {
+		b.round.rate = rate
+		b.report("probing", rate)
+	} else if stalled {
+		b.report("stalled", rate)
+	} else {
+		b.report("slow", rate)
+	}
+}
+
+func (b *adaptiveBody) report(state string, rate float64) {
+	if b.history != nil {
+		b.req.Download.progress(state, int64(rate), b.history.rounds, b.history.attempts)
+	}
+}
+
+func (b *adaptiveBody) stopStream() error {
 	if b.timer != nil {
 		b.timer.Stop()
+		b.timer = nil
 	}
-	if b.cancel != nil {
-		b.cancel()
+	if b.pump != nil {
+		close(b.pump.requests)
 	}
 	err := b.body.Close()
 	if b.pump != nil {
@@ -236,99 +276,17 @@ func (b *adaptiveBody) Close() error {
 	return err
 }
 
-type probeResult struct {
-	id                 string
-	offset             int64
-	sample             []byte
-	resp               *Result
-	cancel             context.CancelFunc
-	rate, originalRate float64
-}
-
-func (b *adaptiveBody) startProbe(rate float64) {
-	// Snapshot reader-owned state before the goroutine starts.
-	var candidates []Candidate
-	for _, c := range b.candidates {
-		if !b.tried[c.ID()] {
-			b.tried[c.ID()] = true
-			candidates = append(candidates, c)
-			break // retain other alternates if a replacement later slows
-		}
+func (b *adaptiveBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
 	}
-	result := make(chan probeResult)
-	b.probe = result
-	offset := b.offset
-	var releases []func()
-	for _, c := range candidates {
-		releases = append(releases, retainCandidate(c))
+	b.closed = true
+	if b.cancel != nil {
+		b.cancel()
 	}
-	go func() {
-		defer func() {
-			for _, release := range releases {
-				release()
-			}
-		}()
-		r := b.probeCandidates(rate, offset, candidates)
-		select {
-		case result <- r:
-		case <-b.ctx.Done():
-			if r.cancel != nil {
-				r.cancel()
-				discard(r.resp)
-			}
-		}
-	}()
-}
-
-func (b *adaptiveBody) probeCandidates(rate float64, offset int64, candidates []Candidate) probeResult {
-	for _, c := range candidates {
-		if b.ctx.Err() != nil {
-			break
-		}
-		req := b.req
-		// Probes supply bytes to an already-open stream, never a client handoff.
-		req.AllowBlobRedirect = false
-		req.Header = b.req.Header.Clone()
-		if req.Header == nil {
-			req.Header = make(http.Header)
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		ctx, cancel := context.WithCancel(b.ctx)
-		timer := time.AfterFunc(b.policy.ProbeTimeout, cancel)
-		start := time.Now()
-		resp, err := c.Attempt(ctx, req)
-		if err != nil {
-			b.logProbe(c.ID(), offset, "request failed", err)
-			timer.Stop()
-			cancel()
-			discard(resp)
-			continue
-		}
-		var first, last, total int64
-		_, scanErr := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
-		valid := resp.StatusCode == http.StatusPartialContent && scanErr == nil && resp.Header.Get("Content-Range") == fmt.Sprintf("bytes %d-%d/%d", first, last, total) && first == offset && total == b.total && last == total-1 && resp.ContentLength == total-first && resp.Header.Get("Content-Encoding") == ""
-		if !valid {
-			b.logProbe(c.ID(), offset, "invalid range", nil)
-			timer.Stop()
-			cancel()
-			discard(resp)
-			continue
-		}
-		// A larger sample reduces handshake/burst bias and gives the original
-		// stream room to advance while this probe runs in the background.
-		sample := make([]byte, min(int64(512*1024), b.total-offset))
-		_, err = io.ReadFull(resp.Body, sample)
-		probeRate := float64(len(sample)) / time.Since(start).Seconds()
-		stopped := timer.Stop()
-		if err != nil || !stopped || ctx.Err() != nil || probeRate <= rate*1.25 {
-			b.logProbe(c.ID(), offset, "sample failed or not faster", err)
-			cancel()
-			discard(resp)
-			continue
-		}
-		return probeResult{c.ID(), offset, sample, resp, cancel, probeRate, rate}
-	}
-	return probeResult{}
+	return b.stopStream()
 }
 
 func (b *adaptiveBody) adopt(r probeResult) bool {
@@ -339,32 +297,18 @@ func (b *adaptiveBody) adopt(r probeResult) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed || skipped < 0 || skipped >= int64(len(r.sample)) {
-		r.cancel()
-		discard(r.resp)
-		b.logProbe(r.id, b.offset, "original overtook probe sample", nil)
+		r.close()
 		return false
 	}
-	old := b.body
-	if b.pump != nil {
-		close(b.pump.stop)
-		_ = old.Close()
-		<-b.pump.done // old Read must release the caller's buffer before reuse
-		b.pump = nil
-	} else {
-		_ = old.Close()
-	}
+	_ = b.stopStream()
 	b.body = &sampleBody{Reader: io.MultiReader(bytes.NewReader(r.sample[skipped:]), r.resp.Body), closer: r.resp.Body, cancel: r.cancel}
 	if b.policy.Logger != nil {
 		b.policy.Logger.Info("slow blob upstream switched", "from", b.current, "to", r.id, "offset", b.offset, "probe_offset", r.offset, "bytes_per_second", int64(r.originalRate), "probe_bytes_per_second", int64(r.rate))
 	}
-	b.current = r.id
+	b.req.Download.selectSource(r.source, b.total, true)
+	b.current, b.source = r.id, r.source
+	b.slowSince = time.Time{}
 	return true
-}
-
-func (b *adaptiveBody) logProbe(id string, offset int64, reason string, err error) {
-	if b.policy.Logger != nil {
-		b.policy.Logger.Debug("blob alternate rejected", "upstream", id, "offset", offset, "reason", reason, "error", withoutURL(err))
-	}
 }
 
 type sampleBody struct {

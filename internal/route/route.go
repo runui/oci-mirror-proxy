@@ -49,7 +49,11 @@ type Route struct {
 
 // Dispatch takes a fresh candidate snapshot and runs the strategy over it.
 func (r Route) Dispatch(ctx context.Context, req scheduler.Request) (*scheduler.Result, error) {
-	return r.Strategy.Execute(ctx, req, r.Source.Candidates())
+	cands := r.Source.Candidates()
+	if req.Resume != nil {
+		cands = req.Download.ResumeCandidates(cands, req.Resume.FailedSource)
+	}
+	return r.Strategy.Execute(ctx, req, cands)
 }
 
 // Table publishes whole immutable generations. Acquire briefly locks to pin a

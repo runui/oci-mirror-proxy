@@ -98,9 +98,8 @@ docker compose down
 
 ## Local builds
 
-Run tests and build a local image:
+From the repository root, build a local image with Docker.
 
 ```sh
-docker build --target test .
 docker build -t oci-mirror-proxy:local --build-arg VERSION=dev .
 ```

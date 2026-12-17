@@ -87,7 +87,7 @@ func TestAdaptiveProbePinsCandidatePastBodyClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	b := &adaptiveBody{
 		ctx: ctx, cancel: cancel, body: io.NopCloser(strings.NewReader("old")),
-		candidates: []Candidate{c}, tried: map[string]bool{}, total: 100,
+		candidates: []Candidate{c}, total: 100,
 		policy: Adaptive{ProbeTimeout: time.Second},
 	}
 	b.startProbe(1)

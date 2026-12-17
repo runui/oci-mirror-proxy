@@ -43,9 +43,9 @@ Each key under `registries` is a registry alias:
 | `race.enabled` | `true` | Enable hedged requests for this registry. |
 | `race.delay` | `500ms` | With racing on, start another upstream if nothing has answered within this time. Must be positive. |
 | `race.max_parallel` | `3` | Maximum concurrent attempts per request. Must be at least 2 when racing is on. |
-| `breaker.threshold` | `3` | Consecutive failures before an upstream is skipped. |
+| `breaker.threshold` | `3` | Consecutive failures before the circuit breaker temporarily skips a mirror. |
 | `breaker.cooldown` | `30s` | How long a skipped upstream stays out of rotation before one probe request is tried. |
-| `upstreams` | `[]` | Ordered list of upstreams. Earlier entries are tried first. |
+| `upstreams` | `[]` | Mirrors in the order the proxy tries them by default. |
 
 Racing sends extra requests to the upstreams. Docker Hub enforces pull rate limits, so racing uses a bounded default of three concurrent attempts. Set `race.enabled: false` to opt out.
 
@@ -95,4 +95,18 @@ With racing disabled, an upstream that connects but never sends response headers
 - **Listen address**: a change to `listen` is logged, and takes effect after a restart.
 - **In-flight transfers**: reload does not interrupt existing HTTP requests or change their resume candidates. Later HTTP requests, including those in the same `docker pull`, use the new configuration.
 
-Adaptive blob switching is enabled by default (10s window, 262144 bytes/s minimum, 5s probe timeout, 3 probe rounds). Set `adaptive.enabled: false` to disable it. Interrupted blob downloads resume automatically. These features do not split a blob into parallel chunks or change Docker layer-download concurrency.
+## Slow layer downloads
+
+If you have multiple mirrors, the proxy can switch to a faster one during a download. Configure `adaptive` separately for each registry. Run `oci-mirror-proxy reload` to apply changes to new requests.
+
+| Setting under `adaptive` | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `true` | Switch mirrors when a layer downloads slowly. Interrupted downloads can still resume when disabled. |
+| `window` | `10s` | Time over which to measure download speed. |
+| `min_bytes_per_second` | `262144` | Look for another mirror below this speed in bytes per second. |
+| `probe_timeout` | `5s` | Time allowed to check one mirror. |
+| `max_switches` | `3` | Regular rounds of mirror checks per layer. |
+| `max_parallel` | `1` | Mirrors to check at the same time per layer. |
+| `reprobe_interval` | `0s` | Minimum wait between extra checks if the layer stays slow. `0s` disables extra checks. |
+| `stall_timeout` | `0s` | How long to wait without progress before checking other mirrors early. `0s` disables early checks. |
+| `prefer_fast_upstreams` | `false` | Prefer recently faster mirrors when starting a layer download. |

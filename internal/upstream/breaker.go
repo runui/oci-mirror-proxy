@@ -55,18 +55,25 @@ func NewBreaker(threshold int, cooldown time.Duration, now func() time.Time) *Br
 	return &Breaker{threshold: threshold, cooldown: cooldown, now: now}
 }
 
+// available checks admission without taking the single half-open lease.
+func (b *Breaker) available() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.canAttempt()
+}
+
+func (b *Breaker) canAttempt() bool {
+	return b.openUntil.IsZero() || (!b.probing && !b.now().Before(b.openUntil))
+}
+
 // Allow reports whether a request may be sent now.
 func (b *Breaker) Allow() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.openUntil.IsZero() {
-		return true
-	}
-	if b.now().Before(b.openUntil) || b.probing {
+	if !b.canAttempt() {
 		return false
 	}
-	// Cooldown has passed and no probe is running: this caller becomes the probe.
-	b.probing = true
+	b.probing = !b.openUntil.IsZero()
 	return true
 }
 

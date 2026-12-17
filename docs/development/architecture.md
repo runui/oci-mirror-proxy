@@ -1,7 +1,4 @@
----
-title: Architecture
-description: Components, request flow, failure handling, and security boundaries.
----
+# Architecture
 
 ## Components
 
@@ -12,7 +9,7 @@ internal/app                composition root: owns configuration state, pools, r
 internal/frontend           Registry v2 HTTP surface dockerd talks to
 internal/route              Dispatcher, middleware chaining, atomically swapped route table
 internal/middleware         logging, blob resumption
-internal/scheduler          strategies: sequential and hedged; the Candidate contract
+internal/scheduler          sequential, hedged and adaptive strategies, download tracking
 internal/upstream           one upstream (endpoint), its breaker and transport; the reconciling pool
 internal/auth               per-upstream authorizers: none, basic, token challenge flow
 internal/secret             secret references and redaction
@@ -44,7 +41,7 @@ internal/cache              reserved extension point for a blob cache (interface
 | 401 with a Bearer challenge | Handled once: a token is fetched and the request is retried. A second 401 rejects that candidate but does not count as a breaker health failure. |
 | 404 | Not a health problem. The next upstream is tried. If every attempted upstream answered 404, the proxy answers 404 and dockerd falls back. |
 | Breaker open | The attempt is skipped without touching the network. |
-| Mid-stream failure of a blob | The download continues from the current offset on another upstream, if that upstream returns a `206` whose `Content-Range` starts at the same offset. Otherwise the original error is surfaced. Up to three resumptions per download. |
+| Mid-stream failure of a blob | Up to three resumptions per layer. The failed source moves to the end. Selection skips responses without an unencoded `206` and matching `Content-Range`. For known sizes the range must end at the last byte and `Content-Length` must equal the remaining size. If all sources fail, the original error is returned. |
 | Client disconnect | The request context is cancelled, the strategy stops, and nothing more is written. |
 | Every upstream failed, not with 404 | 502 `UNAVAILABLE`. dockerd falls back. |
 
@@ -54,11 +51,15 @@ internal/cache              reserved extension point for a blob cache (interface
 
 **Hedged** (default): the first upstream starts immediately. Whenever `race.delay` passes with no answer, another upstream is started, up to `race.max_parallel` in flight. A failed attempt starts the next upstream immediately. The first acceptable response wins, and the other attempts are cancelled.
 
+**Adaptive** monitors a relayed layer across resumptions. Each probe starts at the latest delivered offset. A source must be over 25% faster and its sample must still cover the current position. The proxy skips overlapping bytes and cancels unused probes. Only one round runs per layer.
+
+Temporary failures and insufficient speed trigger waits of 15, 30, 60 and then 120 seconds with jitter. A `429` can extend the wait with `Retry-After`. A `403`, `404` or invalid range excludes the alternative for that layer only.
+
 ## Configuration reload
 
 Upstream changes take effect without restarting the proxy. Unchanged upstreams keep their breaker state and counters. Invalid configuration is rejected while the previous configuration continues serving requests.
 
-Reload does not interrupt existing HTTP transfers or change their resume candidates. Later HTTP requests, including those in the same `docker pull`, use the new configuration. See [changing the configuration](/docs/configuration#changing-the-configuration).
+Reload does not interrupt existing HTTP transfers or change their resume candidates. Later HTTP requests, including those in the same `docker pull`, use the new configuration. See [changing the configuration](https://ocimp.zmide.com/docs/configuration/#changing-the-configuration).
 
 ## Security boundaries
 

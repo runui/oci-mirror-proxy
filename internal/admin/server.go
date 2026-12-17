@@ -17,6 +17,14 @@ func NewHTTPServer(ctl Controller) *http.Server {
 	s := &server{ctl: ctl}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", s.status)
+	mux.HandleFunc("GET /v1/downloads", func(w http.ResponseWriter, _ *http.Request) {
+		provider, ok := ctl.(interface{ Downloads() Downloads })
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, errorResponse{Error: "active downloads are not supported"})
+			return
+		}
+		writeJSON(w, http.StatusOK, provider.Downloads())
+	})
 	mux.HandleFunc("GET /v1/info", func(w http.ResponseWriter, r *http.Request) {
 		// Unsupported information must not be synthesized from status or the
 		// caller's version. Older controller implementations remain usable.

@@ -98,9 +98,8 @@ docker compose down
 
 ## Локальная сборка [#local-builds]
 
-Запуск тестов и сборка локального образа:
+Выполните команду в корневом каталоге репозитория, чтобы собрать локальный образ.
 
 ```sh
-docker build --target test .
 docker build -t oci-mirror-proxy:local --build-arg VERSION=dev .
 ```

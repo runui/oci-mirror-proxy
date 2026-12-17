@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"time"
 )
 
@@ -53,8 +54,13 @@ func runAttempt(ctx context.Context, req Request, c Candidate) (*Result, error) 
 		debug(ctx, "upstream skipped", attrs...)
 	case ctx.Err() != nil:
 		debug(ctx, "upstream attempt cancelled", attrs...)
-	case err == nil && Acceptable(resp):
+	case err == nil && req.accepts(resp):
 		debug(ctx, "upstream hit", attrs...)
+	case err == nil && req.Resume != nil && (Acceptable(resp) || resp.StatusCode == http.StatusRequestedRangeNotSatisfiable):
+		if p := performance(c); p != nil {
+			p.RejectedRanges.Add(1)
+		}
+		debug(ctx, "upstream resume range rejected", attrs...)
 	default:
 		debug(ctx, "upstream attempt failed", attrs...)
 	}

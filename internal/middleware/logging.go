@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"sync/atomic"
 	"time"
 
+	"github.com/runui/oci-mirror-proxy/internal/ociapi"
 	"github.com/runui/oci-mirror-proxy/internal/route"
 	"github.com/runui/oci-mirror-proxy/internal/scheduler"
 )
@@ -25,16 +27,27 @@ func isContentMiss(err error) bool {
 // cancellations are logged at debug level, and content misses at info level,
 // because both are routine. Only genuine failures are logged as warnings.
 func Logging(logger *slog.Logger) route.Middleware {
+	return Observe(logger, nil)
+}
+
+func Observe(logger *slog.Logger, downloads *scheduler.Downloads) route.Middleware {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return func(next route.Dispatcher) route.Dispatcher {
 		return route.DispatcherFunc(func(ctx context.Context, req scheduler.Request) (*scheduler.Result, error) {
-			logger := logger.With("request_id", requestID.Add(1), "registry", req.Registry,
+			id := requestID.Add(1)
+			logger := logger.With("request_id", id, "registry", req.Registry,
 				"kind", req.Kind.String(), "repo", req.Repo, "method", req.Method, "path", req.Path)
 			ctx = scheduler.WithLogger(ctx, logger)
+			if downloads != nil && req.Kind == ociapi.KindBlob && req.Method == http.MethodGet && req.Header.Get("Range") == "" {
+				req.Download = scheduler.NewDownload(id, req)
+			}
 			start := time.Now()
 			resp, err := next.Dispatch(ctx, req)
+			if downloads != nil && req.Download != nil && err == nil && resp.StatusCode == http.StatusOK {
+				downloads.Track(req.Download, resp)
+			}
 			attrs := []any{
 				"elapsed", time.Since(start).String(),
 			}

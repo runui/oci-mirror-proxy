@@ -18,13 +18,10 @@ type rangeCandidate struct {
 }
 
 func (b *adaptiveBody) trySwitch(rate float64) {
-	var candidates []Candidate
-	for _, c := range b.candidates {
-		if !b.tried[c.ID()] {
-			candidates = append(candidates, c)
-		}
+	b.startProbe(rate)
+	for b.round != nil {
+		b.receive(<-b.round.results)
 	}
-	b.adopt(b.probeCandidates(rate, b.offset, candidates))
 }
 
 func (c rangeCandidate) ID() string { return c.id }
@@ -63,9 +60,7 @@ func TestAdaptiveSwitchIntegrity(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := resp.Body.(*adaptiveBody)
-			b.since = time.Now().Add(-2 * time.Second)
 			b.trySwitch(1)
-			b.since = time.Now()
 			rest, err := io.ReadAll(resp.Body)
 			if err != nil || string(prefix)+string(rest) != data {
 				t.Fatalf("corrupted stream: %v", err)
@@ -82,7 +77,7 @@ func TestAdaptiveSwitchIntegrity(t *testing.T) {
 
 func TestAdaptiveProbeTimeoutKeepsOldStream(t *testing.T) {
 	old := &trackingBody{Reader: strings.NewReader("remaining")}
-	b := &adaptiveBody{ctx: t.Context(), req: Request{}, candidates: []Candidate{hang("timeout")}, policy: Adaptive{ProbeTimeout: time.Millisecond}, body: old, total: 100, current: "slow", tried: map[string]bool{}}
+	b := &adaptiveBody{ctx: t.Context(), req: Request{}, candidates: []Candidate{hang("timeout")}, policy: Adaptive{ProbeTimeout: time.Millisecond}, body: old, total: 100, current: "slow"}
 	b.trySwitch(1)
 	if old.closed.Load() || b.current != "slow" {
 		t.Fatal("failed probe replaced old stream")

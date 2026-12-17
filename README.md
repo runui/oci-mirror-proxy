@@ -4,10 +4,10 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A local, read-only registry mirror proxy for dockerd. Manage upstreams at runtime,
-isolate failing mirrors with circuit breakers, race optional hedged requests, and
-resume interrupted layers on another mirror. Docker can still fall back to the
-official registry.
+A local, read-only registry mirror proxy for dockerd. Manage mirrors without
+restarting Docker. The proxy skips failing mirrors, can switch to a faster one
+during a download, and resumes interrupted layers when possible. Docker can
+still fall back to the official registry.
 
 Supports Linux Docker Engine and macOS/Windows Docker Desktop (Linux containers),
 with both containerd and classic graphdriver image stores. No push or local blob cache.
@@ -59,9 +59,7 @@ GIFs are time-compressed previews; the original recordings preserve real timing.
 
 ## Documentation
 
-Read the [documentation website](https://ocimp.zmide.com/docs/). It lives in [apps/docs](apps/docs/README.md), independently
-of the proxy. Its authoritative English and Chinese content is in
-[`apps/docs/content/docs`](apps/docs/content/docs).
+Read the [documentation website](https://ocimp.zmide.com/docs/) or open a guide below.
 
 - [Overview and requirements](apps/docs/content/docs/index.mdx)
 - [Installation](apps/docs/content/docs/installation.mdx)
@@ -69,8 +67,6 @@ of the proxy. Its authoritative English and Chinese content is in
 - [Remote mirror catalogs](apps/docs/content/docs/remotes.mdx) and [catalog details](subscriptions/README.md)
 - [Configuration reference](apps/docs/content/docs/configuration.mdx)
 - [Operations and troubleshooting](apps/docs/content/docs/operations.mdx)
-- [Architecture](apps/docs/content/docs/architecture.mdx)
-- [Testing](apps/docs/content/docs/testing.mdx)
 
 Start from [examples/config.example.yaml](examples/config.example.yaml) for a
 complete configuration with every option explained.

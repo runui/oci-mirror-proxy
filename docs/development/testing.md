@@ -1,7 +1,4 @@
----
-title: Testing
-description: Run project checks and smoke-test a real proxy binary.
----
+# Testing
 
 ## Running checks
 
@@ -36,8 +33,20 @@ curl -i -H 'Range: bytes=0-11' "http://127.0.0.1:24817/v2/library/hello/blobs/$(
 dist/oci-mirror-proxy status --admin-socket $D/admin.sock
 ```
 
+## Testing layer recovery
+
+The HTTP tests stall a layer, reject invalid ranges and verify the SHA-256 digest after switching sources. The scheduler tests cover cancellation, cooldowns and client backpressure. The benchmark copies a 1 MiB layer from memory and measures proxy overhead independently of network speed.
+
+```sh
+go test -race ./internal/app -run 'TestSlowBlobReachesFifthUpstream|TestAdaptiveRecoversAfterResume'
+go test -race ./internal/scheduler -run Adaptive
+go test -run '^$' -bench Adaptive -benchmem ./internal/scheduler
+```
+
+For a cold pull, use a separate Docker daemon with an empty data directory. Keep the platform and image digest fixed. Record `oci-mirror-proxy downloads --json` during the transfer, compare `status --verbose` before and after, and check the digest reported by `docker pull`.
+
 ## Checking dockerd integration
 
-On a Linux host with dockerd, follow [setting up dockerd](/docs/operations#setting-up-dockerd),
+On a Linux host with dockerd, follow [setting up dockerd](https://ocimp.zmide.com/docs/operations/#setting-up-dockerd),
 then run `docker pull hello-world`. For rootless networking, see
-[rootless dockerd](/docs/operations#rootless-dockerd).
+[rootless dockerd](https://ocimp.zmide.com/docs/operations/#rootless-dockerd).

@@ -52,7 +52,7 @@ func TestAdaptiveRecoversStalledRead(t *testing.T) {
 	c := rangeCandidate{"fast", func(context.Context, Request) (*Result, error) {
 		return Stream(&http.Response{StatusCode: 206, ContentLength: int64(len(data)), Header: http.Header{"Content-Range": {"bytes 0-1048575/1048576"}}, Body: io.NopCloser(strings.NewReader(data))}), nil
 	}}
-	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, total: int64(len(data)), current: "stalled", since: time.Now(), tried: map[string]bool{}, candidates: []Candidate{c}, policy: Adaptive{Window: 10 * time.Millisecond, MinBytesPerSecond: 1024, ProbeTimeout: time.Second, MaxSwitches: 1}}
+	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, total: int64(len(data)), current: "stalled", candidates: []Candidate{c}, policy: Adaptive{Window: 10 * time.Millisecond, MinBytesPerSecond: 1024, ProbeTimeout: time.Second, MaxSwitches: 1}}
 	defer b.Close()
 	result := make(chan error, 1)
 	go func() {
@@ -100,7 +100,7 @@ func TestAdaptiveProbeDoesNotPauseOriginal(t *testing.T) {
 		progress.Store(old.reads.Load() - before)
 		return nil, ctx.Err()
 	}}
-	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, total: 128 * 1024, current: "original", since: time.Now(), tried: map[string]bool{}, candidates: []Candidate{c}, policy: Adaptive{Window: 10 * time.Millisecond, MinBytesPerSecond: 1024 * 1024, ProbeTimeout: 60 * time.Millisecond, MaxSwitches: 1}}
+	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, total: 128 * 1024, current: "original", candidates: []Candidate{c}, policy: Adaptive{Window: 10 * time.Millisecond, MinBytesPerSecond: 1024 * 1024, ProbeTimeout: 60 * time.Millisecond, MaxSwitches: 1}}
 	defer b.Close()
 	got, err := io.ReadAll(b)
 	if err != nil || len(got) != 128*1024 {
@@ -113,7 +113,7 @@ func TestAdaptiveProbeDoesNotPauseOriginal(t *testing.T) {
 
 func TestAdaptiveCloseUnblocksRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: &stalledBody{done: make(chan struct{})}, since: time.Now(), policy: Adaptive{Window: time.Hour}}
+	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: &stalledBody{done: make(chan struct{})}, policy: Adaptive{Window: time.Hour}}
 	done := make(chan struct{})
 	go func() { defer close(done); b.Read(make([]byte, 1024)) }()
 	time.Sleep(10 * time.Millisecond)
@@ -134,7 +134,7 @@ func TestAdaptiveCloseCancelsProbe(t *testing.T) {
 		close(finished)
 		return nil, ctx.Err()
 	}}
-	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: io.NopCloser(strings.NewReader("")), tried: map[string]bool{}, candidates: []Candidate{c}, policy: Adaptive{ProbeTimeout: time.Hour}}
+	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: io.NopCloser(strings.NewReader("")), candidates: []Candidate{c}, policy: Adaptive{ProbeTimeout: time.Hour}}
 	b.startProbe(0)
 	<-started
 	b.Close()
@@ -167,7 +167,7 @@ func (b *lateWriteBody) Close() error { b.once.Do(func() { close(b.closed) }); r
 func TestAdaptiveJoinsBorrowedBufferReadOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	old := &lateWriteBody{started: make(chan struct{}), closed: make(chan struct{}), exited: make(chan struct{})}
-	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, since: time.Now(), policy: Adaptive{Window: time.Hour}}
+	b := &adaptiveBody{ctx: ctx, cancel: cancel, body: old, policy: Adaptive{Window: time.Hour}}
 	done := make(chan struct{})
 	go func() { b.Read(make([]byte, 1024)); close(done) }()
 	<-old.started

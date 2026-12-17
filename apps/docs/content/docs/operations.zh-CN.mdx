@@ -13,7 +13,8 @@ description: 命令、Docker 接入、服务管理与故障排查。
 | --- | --- |
 | `init [--config F] [--force]` | 写入默认配置文件。 |
 | `serve [--config F] [--admin-socket S] [--log-level L]` | 在前台运行代理。 |
-| `status [--admin-socket S]` | 显示各上游的熔断状态、请求数、失败数和最近一次延迟。 |
+| `status [--admin-socket S] [--verbose] [--json]` | 查看镜像源状态。加上 `--verbose` 可对比各源的速度和正在下载的层数。 |
+| `downloads [--admin-socket S] [--json]` | 查看正在通过代理下载的镜像层、进度、速度和当前镜像源。 |
 | `reload [--admin-socket S]` | 重新读取运行中代理的配置文件。 |
 | `upstream list [--registry R]` | 列出上游。 |
 | `upstream add --url U [--id I --registry R --auth T --username N --password-ref REF --first-byte D --overall D --ca-file F --insecure-skip-verify --disabled]` | 添加上游，旧版 ID 可省略。 |
@@ -164,6 +165,7 @@ rootless 默认使用 `$XDG_CONFIG_HOME/docker/daemon.json` 和 `$XDG_RUNTIME_DI
 | 现象 | 可能原因与处理方式 |
 | --- | --- |
 | `dockerd` 未连接代理 | 执行 `doctor`，检查 `advertise`、`listen` 和防火墙。注意 rootless dockerd 默认无法访问宿主机回环地址。 |
+| 某一层的下载进度不再变化 | 拉取时执行 `oci-mirror-proxy downloads` 查看当前镜像源，用 `oci-mirror-proxy status --verbose` 对比各源速度，并检查[下载设置](/zh-CN/docs/configuration#slow-layer-downloads)。 |
 | 每次拉取都慢约 5 秒 | 关闭竞速时，首个尝试的上游可能一直不返回响应头。检查 `status` 和 `race.enabled`；连续失败触发熔断后会暂时跳过该上游。可按需降低 `timeouts.first_byte` 或重新启用竞速。 |
 | 某上游被跳过 | 熔断器已打开。`status` 可查看状态，经过 `breaker.cooldown` 后会再次探测。 |
 | 拉取回退到 Docker Hub | 代理返回了 404 或 502。检查 `status` 和 `WARN` 日志。镜像缺失时回退属于正常行为。 |

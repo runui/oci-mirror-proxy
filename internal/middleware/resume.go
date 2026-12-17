@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
+	"sync"
 
 	"github.com/runui/oci-mirror-proxy/internal/ociapi"
 	"github.com/runui/oci-mirror-proxy/internal/route"
@@ -34,11 +33,15 @@ func Resume(maxResumes int) route.Middleware {
 			if err != nil || !resumable(req, resp) {
 				return resp, err
 			}
+			ctx, cancel := context.WithCancel(ctx)
 			resp.Body = &resumeBody{
 				ctx:         ctx,
+				cancel:      cancel,
 				next:        next,
 				req:         req,
 				body:        resp.Body,
+				total:       resp.ContentLength,
+				source:      resp.Source,
 				resumesLeft: maxResumes,
 			}
 			return resp, nil
@@ -52,33 +55,49 @@ func resumable(req scheduler.Request, resp *scheduler.Result) bool {
 	return req.Kind == ociapi.KindBlob &&
 		req.Method == http.MethodGet &&
 		req.Header.Get("Range") == "" &&
-		resp.StatusCode == http.StatusOK
+		len(resp.Header.Values("Content-Encoding")) == 0 && !resp.Uncompressed &&
+		resp.StatusCode == http.StatusOK && resp.ContentLength != 0
 }
 
 // resumeBody reads a blob and transparently reopens it after a failure.
 type resumeBody struct {
 	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex       // serialize closing and replacing the stream, never held during Read or Dispatch
 	next        route.Dispatcher // the layer below Resume, so reopening does not nest wrappers
 	req         scheduler.Request
 	body        io.ReadCloser
+	total       int64
+	source      scheduler.Candidate
 	offset      int64 // bytes already delivered to the caller
 	resumesLeft int
+	pending     error // return a partial read before changing the source of subsequent bytes
 }
 
 func (b *resumeBody) Read(p []byte) (int, error) {
+	if b.pending != nil {
+		err := b.pending
+		b.pending = nil
+		if b.ctx.Err() != nil || b.reopen() != nil {
+			return 0, err
+		}
+	}
 	n, err := b.body.Read(p)
 	b.offset += int64(n)
-	// A clean EOF ends the stream. A broken connection surfaces as an error
-	// (io.ErrUnexpectedEOF when Content-Length is known). When the length is
-	// unknown, a dropped connection can look like EOF, and the daemon's digest
-	// check is the final guard against that.
+	if b.total > 0 && b.offset < b.total && errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
 	if err == nil || errors.Is(err, io.EOF) {
 		return n, err
 	}
-	if b.resumesLeft == 0 || b.ctx.Err() != nil {
+	if b.resumesLeft == 0 || b.ctx.Err() != nil || (b.total > 0 && b.offset >= b.total) {
 		return n, err
 	}
 	b.resumesLeft--
+	if n > 0 {
+		b.pending = err
+		return n, nil
+	}
 	if rerr := b.reopen(); rerr != nil {
 		return n, err // report the original failure, which is the root cause
 	}
@@ -86,12 +105,22 @@ func (b *resumeBody) Read(p []byte) (int, error) {
 }
 
 func (b *resumeBody) Close() error {
+	b.cancel()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.body.Close()
 }
 
 // reopen continues the download at b.offset, possibly from a different upstream.
 func (b *resumeBody) reopen() error {
+	b.mu.Lock()
+	if err := b.ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return err
+	}
 	_ = b.body.Close()
+	b.body = http.NoBody
+	b.mu.Unlock()
 
 	req := b.req
 	// The original response is already committed. A resumed request must return
@@ -102,31 +131,33 @@ func (b *resumeBody) reopen() error {
 		req.Header = make(http.Header)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", b.offset))
+	req.Resume = &scheduler.ResumeRange{Offset: b.offset, Total: b.total}
+	if b.source != nil {
+		req.Resume.FailedSource = b.source.ID()
+	}
+	if req.Download != nil {
+		req.Resume.FailedSource = req.Download.SourceID()
+	}
 
 	resp, err := b.next.Dispatch(b.ctx, req)
 	if err != nil {
 		return err
 	}
 	// Accept only a genuine partial response that starts exactly where we stopped.
-	start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
-	if resp.StatusCode != http.StatusPartialContent || !ok || start != b.offset {
+	total, ok := req.Resume.ValidatedTotal(resp)
+	if !ok {
 		_ = resp.Body.Close()
 		return ErrRangeIgnored
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ctx.Err(); err != nil {
+		_ = resp.Body.Close()
+		return err
+	}
 	b.body = resp.Body
+	b.source = resp.Source
+	b.total = total
+	req.Download.Resumed(resp.Source, total)
 	return nil
-}
-
-// contentRangeStart parses the first byte offset from "bytes START-END/TOTAL".
-func contentRangeStart(v string) (int64, bool) {
-	unit, spec, ok := strings.Cut(strings.TrimSpace(v), " ")
-	if !ok || unit != "bytes" {
-		return 0, false
-	}
-	first, _, ok := strings.Cut(spec, "-")
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(first, 10, 64)
-	return n, err == nil
 }

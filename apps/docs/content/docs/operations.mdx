@@ -11,7 +11,8 @@ Inspect a remote catalog without subscribing using `remote show [--url U] [--reg
 | --- | --- |
 | `init [--config F] [--force]` | Write a default configuration file. |
 | `serve [--config F] [--admin-socket S] [--log-level L]` | Run the proxy in the foreground. |
-| `status [--admin-socket S]` | Show each upstream's breaker state, request and failure counts, and last latency. |
+| `status [--admin-socket S] [--verbose] [--json]` | Show mirror health. Use `--verbose` to compare speeds and active downloads. |
+| `downloads [--admin-socket S] [--json]` | Show the progress, speed and current mirror for each layer being downloaded through the proxy. |
 | `reload [--admin-socket S]` | Re-read the configuration file of a running proxy. |
 | `upstream list [--registry R]` | List upstreams. |
 | `upstream add --url U [--id I --registry R --auth T --username N --password-ref REF --first-byte D --overall D --ca-file F --insecure-skip-verify --disabled]` | Add an upstream; the legacy ID is optional. |
@@ -146,6 +147,7 @@ Logs go to stderr in `logfmt` format. Levels:
 | Symptom | Likely cause and what to do |
 | --- | --- |
 | `dockerd` not connecting to the proxy | Run `doctor`. Check `advertise`, the `listen` address and the firewall. Remember that rootless dockerd cannot reach host loopback by default. |
+| A layer stops making progress | Run `oci-mirror-proxy downloads` during the pull. Compare mirrors with `oci-mirror-proxy status --verbose` and review the [download settings](/docs/configuration#slow-layer-downloads). |
 | Every pull is slow by about 5 seconds | With racing disabled, an upstream that never sends response headers may be tried first. Check `status` and `race.enabled`. Its breaker temporarily skips it after repeated failures; lower `timeouts.first_byte` or re-enable racing if appropriate. |
 | An upstream is skipped | Its breaker is open. `status` shows the state. It is probed again after `breaker.cooldown`. |
 | Pulls fall back to Docker Hub | The proxy answered 404 or 502. Check `status` and the `WARN` lines. Missing images legitimately fall back. |

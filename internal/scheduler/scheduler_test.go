@@ -305,7 +305,7 @@ func TestOnlyVerifiedHandoffsAreAcceptable(t *testing.T) {
 }
 
 func TestExhaustedRedactsSignedURL(t *testing.T) {
-	f := newFailure("cdn", nil, &url.Error{Op: "Get", URL: "https://cdn.example/blob?secret=signature", Err: errors.New("connection failed")})
+	f := Request{}.failure("cdn", nil, &url.Error{Op: "Get", URL: "https://cdn.example/blob?secret=signature", Err: errors.New("connection failed")})
 	msg := (&Exhausted{Failures: []Failure{f}}).Error()
 	if strings.Contains(msg, "signature") || !strings.Contains(msg, "connection failed") {
 		t.Fatalf("unsafe or unhelpful error: %s", msg)

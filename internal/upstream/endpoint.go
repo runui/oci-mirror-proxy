@@ -27,13 +27,16 @@ type Env struct {
 
 // Endpoint is one upstream registry. It implements scheduler.Candidate.
 type Endpoint struct {
-	refs    atomic.Int64 // generation owners and live attempts, including background probes
-	spec    config.Upstream
-	base    *url.URL
-	client  *http.Client
-	auth    auth.Authorizer
-	breaker *Breaker
-	stats   stats
+	refs        atomic.Int64 // generation owners and live attempts, including background probes
+	spec        config.Upstream
+	base        *url.URL
+	client      *http.Client
+	auth        auth.Authorizer
+	breaker     *Breaker
+	stats       stats
+	performance scheduler.Performance
+	retryAfter  atomic.Pointer[time.Time]
+	now         func() time.Time
 	// delegateURL is injectable for local TLS tests; production uses the public
 	// destination checks in publicDownloadURL, never a configurable bypass.
 	delegateURL func(context.Context, *url.URL) bool
@@ -73,6 +76,7 @@ func NewEndpoint(ctx context.Context, spec config.Upstream, breaker config.Break
 		base:    base,
 		client:  client,
 		auth:    a,
+		now:     env.Now,
 		breaker: NewBreaker(breaker.Threshold, breaker.Cooldown, env.Now),
 	}, nil
 }
@@ -87,6 +91,15 @@ func (e *Endpoint) ID() string {
 
 // URL returns the configured base URL, never an authenticated or redirected URL.
 func (e *Endpoint) URL() string { return e.spec.URL }
+
+func (e *Endpoint) Performance() *scheduler.Performance { return &e.performance }
+
+// ProbeAvailable avoids spending a slow window on an already open circuit.
+// Attempt still checks admission atomically, including the half-open lease.
+func (e *Endpoint) ProbeAvailable() bool {
+	until := e.retryAfter.Load()
+	return (until == nil || !e.now().Before(*until)) && e.breaker.available()
+}
 
 // Spec returns the definition this endpoint was built from.
 func (e *Endpoint) Spec() config.Upstream { return e.spec }
@@ -131,6 +144,9 @@ func (e *Endpoint) Release() {
 }
 
 func (e *Endpoint) attempt(ctx context.Context, req scheduler.Request) (*scheduler.Result, error) {
+	if until := e.retryAfter.Load(); until != nil && e.now().Before(*until) {
+		return nil, scheduler.ErrSkipped
+	}
 	if !e.breaker.Allow() {
 		return nil, scheduler.ErrSkipped
 	}
@@ -144,6 +160,16 @@ func (e *Endpoint) attempt(ctx context.Context, req scheduler.Request) (*schedul
 		// The caller cancelled (for example a hedging loser). Not the upstream's fault.
 		e.breaker.Abort()
 	case err != nil || resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+		if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+			now := e.now()
+			if until := scheduler.RetryAfter(resp.Header.Get("Retry-After"), now); until.After(now) {
+				for old := e.retryAfter.Load(); old == nil || old.Before(until); old = e.retryAfter.Load() {
+					if e.retryAfter.CompareAndSwap(old, &until) {
+						break
+					}
+				}
+			}
+		}
 		// Transport errors, server errors and rate limiting count against the upstream.
 		e.breaker.Failure()
 		e.stats.failures.Add(1)
@@ -220,14 +246,20 @@ func (e *Endpoint) target(apiPath string) string {
 
 // Status returns a point-in-time view of this endpoint for operators.
 func (e *Endpoint) Status() Status {
+	p := &e.performance
+	last, avg, at := p.Rates()
 	return Status{
-		ID:          e.spec.ID,
-		URL:         e.spec.URL,
-		Disabled:    e.spec.Disabled,
-		Breaker:     e.breaker.State().String(),
-		Requests:    e.stats.requests.Load(),
-		Failures:    e.stats.failures.Load(),
-		LastLatency: time.Duration(e.stats.lastLatency.Load()).String(),
+		ID:              e.spec.ID,
+		URL:             e.spec.URL,
+		Disabled:        e.spec.Disabled,
+		Breaker:         e.breaker.State().String(),
+		Requests:        e.stats.requests.Load(),
+		Failures:        e.stats.failures.Load(),
+		LastLatency:     time.Duration(e.stats.lastLatency.Load()).String(),
+		ActiveDownloads: p.Active.Load(), DownloadedBytes: p.Bytes.Load(),
+		LastDownloadBPS: last, EWMADownloadBPS: avg, LastSampleAt: at,
+		SlowWindows: p.Slow.Load(), ProbeAttempts: p.Attempts.Load(), ProbeSuccesses: p.Successes.Load(),
+		SwitchesIn: p.In.Load(), SwitchesOut: p.Out.Load(), RangeRejections: p.RejectedRanges.Load(),
 	}
 }
 

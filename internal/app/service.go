@@ -45,13 +45,15 @@ type Options struct {
 // requests never take that lock: they briefly acquire a runtime generation,
 // then serve the entire response without holding configuration locks.
 type Service struct {
-	build    admin.BuildInfo
-	path     string
-	logger   *slog.Logger
-	logLevel *slog.LevelVar
-	env      upstream.Env
-	table    *route.Table
-	middle   []route.Middleware
+	build      admin.BuildInfo
+	path       string
+	logger     *slog.Logger
+	logLevel   *slog.LevelVar
+	env        upstream.Env
+	table      *route.Table
+	middle     []route.Middleware
+	downloads  scheduler.Downloads
+	probeSlots chan struct{}
 
 	mu      sync.Mutex
 	applied config.Config
@@ -76,18 +78,16 @@ func New(ctx context.Context, opts Options) (*Service, error) {
 		}
 	}
 	s := &Service{
-		build:    admin.CurrentBuild(opts.Version),
-		path:     opts.ConfigPath,
-		logger:   logger,
-		logLevel: opts.LogLevel,
-		env:      upstream.Env{Secrets: secrets, Now: opts.Now},
-		table:    route.NewTable(),
-		middle: []route.Middleware{
-			middleware.Logging(logger),
-			middleware.Resume(resumeAttempts),
-		},
-		pools: make(map[string]*upstream.Pool),
+		build:      admin.CurrentBuild(opts.Version),
+		path:       opts.ConfigPath,
+		logger:     logger,
+		logLevel:   opts.LogLevel,
+		env:        upstream.Env{Secrets: secrets, Now: opts.Now},
+		table:      route.NewTable(),
+		probeSlots: make(chan struct{}, 8),
+		pools:      make(map[string]*upstream.Pool),
 	}
+	s.middle = []route.Middleware{middleware.Observe(logger, &s.downloads), middleware.Resume(resumeAttempts)}
 	if err := s.apply(ctx, cfg, nil); err != nil {
 		return nil, err
 	}
@@ -156,7 +156,13 @@ func (s *Service) dispatcher(reg config.Registry, pool *upstream.Pool) route.Dis
 		strategy = scheduler.Hedged{Delay: reg.Race.Delay, MaxParallel: reg.Race.MaxParallel}
 	}
 	if reg.Adaptive.Enabled {
-		strategy = scheduler.Adaptive{Base: strategy, Window: reg.Adaptive.Window, MinBytesPerSecond: reg.Adaptive.MinBytesPerSecond, ProbeTimeout: reg.Adaptive.ProbeTimeout, MaxSwitches: reg.Adaptive.MaxSwitches, Logger: s.logger}
+		a := reg.Adaptive
+		strategy = scheduler.Adaptive{
+			Base: strategy, Window: a.Window, MinBytesPerSecond: a.MinBytesPerSecond,
+			ProbeTimeout: a.ProbeTimeout, MaxSwitches: a.MaxSwitches, MaxParallel: a.MaxParallel,
+			ReprobeInterval: a.ReprobeInterval, StallTimeout: a.StallTimeout,
+			PreferFastUpstreams: a.PreferFastUpstreams, Slots: s.probeSlots, Logger: s.logger,
+		}
 	}
 	return route.Chain(route.Route{Source: pool, Strategy: strategy}, s.middle...)
 }
@@ -202,6 +208,10 @@ func (s *Service) Info() admin.ServerInfo {
 		cfg.Registries = append(cfg.Registries, admin.RegistryInfo{Alias: alias, Origin: s.applied.Registries[alias].Origin})
 	}
 	return admin.ServerInfo{SchemaVersion: 1, Server: s.build, APIVersion: "v1", Config: cfg}
+}
+
+func (s *Service) Downloads() admin.Downloads {
+	return admin.Downloads{Downloads: s.downloads.Snapshot()}
 }
 
 // Status implements admin.Controller.

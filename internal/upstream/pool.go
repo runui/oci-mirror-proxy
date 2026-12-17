@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/runui/oci-mirror-proxy/internal/config"
 	"github.com/runui/oci-mirror-proxy/internal/scheduler"
@@ -11,13 +12,24 @@ import (
 
 // Status is the operator-facing view of one upstream.
 type Status struct {
-	ID          string `json:"id"`
-	URL         string `json:"url"`
-	Disabled    bool   `json:"disabled,omitzero"`
-	Breaker     string `json:"breaker"`
-	Requests    int64  `json:"requests"`
-	Failures    int64  `json:"failures"`
-	LastLatency string `json:"last_latency,omitempty"`
+	ID              string    `json:"id"`
+	URL             string    `json:"url"`
+	Disabled        bool      `json:"disabled,omitzero"`
+	Breaker         string    `json:"breaker"`
+	Requests        int64     `json:"requests"`
+	Failures        int64     `json:"failures"`
+	LastLatency     string    `json:"last_latency,omitempty"`
+	ActiveDownloads int64     `json:"active_downloads"`
+	DownloadedBytes int64     `json:"downloaded_bytes"`
+	LastDownloadBPS int64     `json:"last_download_bps"`
+	EWMADownloadBPS int64     `json:"ewma_download_bps"`
+	LastSampleAt    time.Time `json:"last_sample_at,omitzero"`
+	SlowWindows     int64     `json:"slow_windows"`
+	ProbeAttempts   int64     `json:"probe_attempts"`
+	ProbeSuccesses  int64     `json:"probe_successes"`
+	SwitchesIn      int64     `json:"switches_in"`
+	SwitchesOut     int64     `json:"switches_out"`
+	RangeRejections int64     `json:"range_rejections"`
 }
 
 // Pool owns the upstreams of one registry. Readers take an immutable snapshot of

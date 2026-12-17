@@ -5,7 +5,7 @@ import { messages } from './messages';
 
 const features = [
 	{ icon: Radio, slug: 'operations' },
-	{ icon: ShieldCheck, slug: 'architecture' },
+	{ icon: ShieldCheck, slug: '' },
 	{ icon: RotateCcw, slug: 'configuration' },
 ];
 const recordings = ['direct-mirror', 'oci-mirror-proxy'];

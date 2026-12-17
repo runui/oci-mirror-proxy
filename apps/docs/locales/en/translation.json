@@ -53,8 +53,8 @@
 		"featuresLabel": "Features",
 		"features": [
 			{ "title": "Upstreams, on your terms.", "text": "Add, remove, and disable mirrors without restarting dockerd." },
-			{ "title": "Isolate failures. Keep pulling.", "text": "Circuit breakers take failing mirrors out of rotation until a probe succeeds." },
-			{ "title": "Resume. Don’t restart.", "text": "Continue an interrupted layer from the same byte offset on another mirror." }
+			{ "title": "Switch mirrors automatically.", "text": "Skip failing mirrors and switch to a faster one when a download slows down." },
+			{ "title": "Resume interrupted downloads.", "text": "Pick up where a layer stopped when another mirror supports resuming." }
 		],
 		"previewLabel": "IN ACTION / A REAL PULL",
 		"previewTitle": "Less waiting. More progress.",

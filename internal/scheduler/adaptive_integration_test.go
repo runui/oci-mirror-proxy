@@ -62,7 +62,7 @@ func TestAdaptiveHTTPFailover(t *testing.T) {
 				return Stream(resp), err
 			}}
 			old := &trackingBody{Reader: strings.NewReader(data[4096:])}
-			b := &adaptiveBody{ctx: t.Context(), req: Request{Kind: ociapi.KindBlob, AllowBlobRedirect: true}, candidates: []Candidate{candidate}, policy: Adaptive{ProbeTimeout: time.Second}, body: old, total: int64(len(data)), offset: 4096, current: "original", tried: map[string]bool{}}
+			b := &adaptiveBody{ctx: t.Context(), req: Request{Kind: ociapi.KindBlob, AllowBlobRedirect: true}, candidates: []Candidate{candidate}, policy: Adaptive{ProbeTimeout: time.Second}, body: old, total: int64(len(data)), offset: 4096, current: "original"}
 			defer b.Close()
 			b.trySwitch(1)
 			rest, err := io.ReadAll(b)

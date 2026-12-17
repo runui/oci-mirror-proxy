@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/runui/oci-mirror-proxy/internal/ociapi"
 	"github.com/runui/oci-mirror-proxy/internal/route"
@@ -55,13 +57,13 @@ func partial(start, body string, total string) func(scheduler.Request) *http.Res
 	return func(scheduler.Request) *http.Response {
 		h := http.Header{}
 		h.Set("Content-Range", "bytes "+start+"-"+total)
-		return &http.Response{StatusCode: http.StatusPartialContent, Header: h, Body: io.NopCloser(strings.NewReader(body))}
+		return &http.Response{StatusCode: http.StatusPartialContent, Header: h, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}
 	}
 }
 
 func broken(data string) func(scheduler.Request) *http.Response {
 	return func(scheduler.Request) *http.Response {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: &brokenBody{r: strings.NewReader(data)}}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: -1, Body: &brokenBody{r: strings.NewReader(data)}}
 	}
 }
 
@@ -70,7 +72,7 @@ func brokenPartial(start, data, total string) func(scheduler.Request) *http.Resp
 	return func(scheduler.Request) *http.Response {
 		h := http.Header{}
 		h.Set("Content-Range", "bytes "+start+"-"+total)
-		return &http.Response{StatusCode: http.StatusPartialContent, Header: h, Body: &brokenBody{r: strings.NewReader(data)}}
+		return &http.Response{StatusCode: http.StatusPartialContent, Header: h, ContentLength: -1, Body: &brokenBody{r: strings.NewReader(data)}}
 	}
 }
 
@@ -106,6 +108,28 @@ func TestResumeContinuesFromCurrentOffset(t *testing.T) {
 	}
 	if len(*seen) != 2 {
 		t.Fatalf("dispatched %d requests, want 2", len(*seen))
+	}
+}
+
+func TestResumeLearnsLengthFromPartialResponse(t *testing.T) {
+	next, seen := scripted(
+		broken("012"),
+		func(req scheduler.Request) *http.Response {
+			// The first resume reveals the size but ends early without a read error.
+			resp := partial("3", "34", "9/10")(req)
+			resp.ContentLength = -1
+			return resp
+		},
+		partial("5", "56789", "9/10"),
+	)
+	resp, err := resumed(next, 2, blobRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || string(got) != "0123456789" || len(*seen) != 3 || (*seen)[2].Resume.Total != 10 || (*seen)[2].Header.Get("Range") != "bytes=5-" {
+		t.Fatalf("received %q in %d requests: %v", got, len(*seen), err)
 	}
 }
 
@@ -160,6 +184,33 @@ func TestResumeLeavesRangeRequestsAlone(t *testing.T) {
 	}
 }
 
+func TestCloseInterruptsPendingResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		started := make(chan struct{})
+		next := route.DispatcherFunc(func(ctx context.Context, req scheduler.Request) (*scheduler.Result, error) {
+			if req.Resume == nil {
+				return scheduler.Stream(broken("data")(req)), nil
+			}
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		resp, err := Resume(3)(next).Dispatch(ctx, blobRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := io.ReadAll(resp.Body); done <- err }()
+		<-started
+		resp.Body.Close()
+		if err := <-done; !errors.Is(err, io.ErrUnexpectedEOF) || ctx.Err() != nil {
+			t.Fatalf("resume outlived Close: %v, parent %v", err, ctx.Err())
+		}
+	})
+}
+
 func TestResumeStopsAfterMaxResumes(t *testing.T) {
 	// One resume is allowed. The resumed body also breaks, so the error must surface.
 	next, seen := scripted(
@@ -198,7 +249,7 @@ func TestNonBlobRequestsAreNotWrapped(t *testing.T) {
 	}
 }
 
-func TestContentRangeStart(t *testing.T) {
+func TestResumeRangeValidation(t *testing.T) {
 	tests := map[string]struct {
 		in    string
 		start int64
@@ -211,9 +262,9 @@ func TestContentRangeStart(t *testing.T) {
 		"malformed": {"bytes x-9/10", 0, false},
 	}
 	for name, tc := range tests {
-		start, ok := contentRangeStart(tc.in)
-		if start != tc.start || ok != tc.ok {
-			t.Errorf("%s: contentRangeStart(%q) = %d, %v", name, tc.in, start, ok)
+		resp := scheduler.Stream(&http.Response{StatusCode: 206, ContentLength: -1, Header: http.Header{"Content-Range": {tc.in}}})
+		if ok := (scheduler.ResumeRange{Offset: tc.start}).Valid(resp); ok != tc.ok {
+			t.Errorf("%s: range %q valid = %v", name, tc.in, ok)
 		}
 	}
 }

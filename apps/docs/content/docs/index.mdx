@@ -3,12 +3,12 @@ title: Overview
 description: A local, read-only registry mirror proxy for dockerd.
 ---
 
-A local, read-only registry mirror proxy for dockerd. It sits between dockerd and one or more user-chosen Registry v2 mirrors and adds what dockerd's built-in mirror support lacks:
+oci-mirror-proxy lets you pull images through the Registry v2 mirrors you choose. Once connected, keep using `docker pull` as usual.
 
 - **Runtime management.** Add, remove and disable upstreams without restarting dockerd.
-- **Failure isolation.** After the configured number of consecutive failures, a circuit breaker takes an unresponsive or failing mirror out of rotation until a probe succeeds.
-- **Configurable racing.** Hedged requests use the first acceptable response. Racing is enabled by default and can be disabled.
-- **Resumable layers.** A layer that breaks mid-transfer continues from the same byte offset on another mirror, and the daemon still verifies the digest.
+- **Automatic failover.** The proxy temporarily skips mirrors that repeatedly fail.
+- **Slow downloads.** The proxy can [switch to a faster mirror](/docs/configuration#slow-layer-downloads) while a layer downloads. Run `oci-mirror-proxy downloads` to check progress.
+- **Interrupted downloads.** When another mirror supports resuming, the download continues from where it stopped. Docker verifies the completed layer.
 - **Official-registry fallback.** If the proxy cannot serve a request, dockerd can try the official registry through its configured fallback path. The registry must still be reachable and allow the pull.
 
 It supports both dockerd image stores: containerd (`hosts.toml`) and the classic graphdriver store (`daemon.json`, docker.io only).
@@ -27,13 +27,11 @@ oci-mirror-proxy completed in **508.0 s** versus **740.3 s** directly from the m
 | ![Direct mirror pull](/demos/direct-mirror.gif)  |     ![Proxy pull](/demos/oci-mirror-proxy.gif)      |
 | [asciinema recording](/demos/direct-mirror.cast) | [asciinema recording](/demos/oci-mirror-proxy.cast) |
 
-GIFs are time-compressed previews; the original recordings preserve real timing. See the [recording details](https://github.com/runui/oci-mirror-proxy/blob/master/docs/demos/README.md).
+The GIFs show sped-up previews. The recordings preserve the original timing.
 
 ## Status
 
-Supported features: the registry API for pulls, failover, circuit breaking, hedged requests, blob resumption, token and basic authentication, the admin socket, configuration reload, and dockerd setup with revert.
-
-Not supported: push, a local blob cache, keychain secret backends, and metrics export.
+The proxy supports token and HTTP Basic authentication for mirrors. You can reload the configuration while the service is running and revert changes to Docker settings. Image pushes, local layer caching, keychain storage and metrics export are unavailable.
 
 ## Requirements
 

@@ -4,8 +4,9 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-为 dockerd 提供的本地只读镜像仓库代理。支持运行时管理镜像源、熔断隔离故障、
-可选对冲竞速，以及切换镜像源续传中断的镜像层。Docker 仍可回退到官方仓库。
+为 dockerd 提供的本地只读镜像仓库代理。无需重启 Docker 即可管理镜像源。
+代理会跳过故障源，下载缓慢时可切换到更快的源，下载中断后可从支持续传的源继续下载。
+Docker 仍可回退到官方仓库。
 
 支持 Linux Docker Engine 和 macOS/Windows Docker Desktop（Linux 容器模式），
 兼容 containerd 和传统 graphdriver 镜像存储。暂不支持推送和本地 blob 缓存。
@@ -54,8 +55,7 @@ GIF 为加速预览，原始录制保留真实时间。
 
 ## 文档
 
-访问[文档站](https://ocimp.zmide.com/zh-CN/docs/)。站点位于 [apps/docs](apps/docs/README.md)，独立于代理部署。
-中英文正文统一维护在 [`apps/docs/content/docs`](apps/docs/content/docs)。
+访问[文档站](https://ocimp.zmide.com/zh-CN/docs/)，或直接阅读下方指南。
 
 - [概览与环境要求](apps/docs/content/docs/index.zh-CN.mdx)
 - [安装](apps/docs/content/docs/installation.zh-CN.mdx)
@@ -63,7 +63,5 @@ GIF 为加速预览，原始录制保留真实时间。
 - [远端镜像订阅](apps/docs/content/docs/remotes.zh-CN.mdx)与[镜像目录说明](subscriptions/README.zh-CN.md)
 - [配置参考](apps/docs/content/docs/configuration.zh-CN.mdx)
 - [运维与故障排查](apps/docs/content/docs/operations.zh-CN.mdx)
-- [架构说明](apps/docs/content/docs/architecture.zh-CN.mdx)
-- [测试说明](apps/docs/content/docs/testing.zh-CN.mdx)
 
 [examples/config.example.yaml](examples/config.example.yaml) 提供了完整配置及各选项说明。

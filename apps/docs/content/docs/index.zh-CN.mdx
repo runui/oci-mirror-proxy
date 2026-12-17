@@ -3,12 +3,12 @@ title: 概览
 description: 为 dockerd 提供的本地只读镜像仓库代理。
 ---
 
-oci-mirror-proxy 是为 dockerd 提供的本地只读镜像代理，连接 dockerd 与你选择的 Registry v2 镜像源，在内置镜像加速功能的基础上提供：
+oci-mirror-proxy 让 Docker 通过你选择的 Registry v2 镜像源拉取镜像。接入后，照常使用 `docker pull` 即可。
 
 - **运行时管理。** 无需重启 dockerd，即可添加、移除和禁用上游镜像源。
-- **故障隔离。** 无响应或故障镜像源连续失败达到配置的阈值后，熔断器会将其移出候选列表，直到探测成功。
-- **镜像源竞速。** 首个镜像源响应较慢时，再向其他镜像源发起请求，使用最先返回有效响应的结果。默认启用，也可按需关闭。
-- **镜像层断点续传。** 传输中断后，可从同一字节偏移量切换到另一个镜像源继续下载，摘要仍由 daemon 校验。
+- **自动跳过故障源。** 镜像源连续失败时，代理会暂时跳过它。
+- **下载缓慢时切源。** 代理可以在下载过程中[切换到更快的镜像源](/zh-CN/docs/configuration#slow-layer-downloads)。运行 `oci-mirror-proxy downloads` 可查看进度。
+- **断点续传。** 其他镜像源支持续传时，可以从中断处继续下载。Docker 会在下载完成后校验镜像层。
 - **回退到官方仓库。** 代理无法处理请求时，dockerd 可按已配置的回退路径尝试官方仓库。前提是本机能访问官方仓库，并有权拉取该镜像。
 
 支持 dockerd 的两种镜像存储后端：containerd（`hosts.toml`）和传统 graphdriver（`daemon.json`，仅限 docker.io）。
@@ -27,15 +27,13 @@ oci-mirror-proxy 是为 dockerd 提供的本地只读镜像代理，连接 docke
 |    ![直接拉取](/demos/direct-mirror.gif)    |  ![通过代理拉取](/demos/oci-mirror-proxy.gif)  |
 | [asciinema 录制](/demos/direct-mirror.cast) | [asciinema 录制](/demos/oci-mirror-proxy.cast) |
 
-GIF 为加速预览，原始录制保留真实时间。 [录制说明](https://github.com/runui/oci-mirror-proxy/blob/master/docs/demos/README.zh-CN.md)提供了录制工具和背景信息。
+GIF 为加速预览，原始录制保留真实时间。
 
 <span id="项目状态" />
 
 ## 项目状态 [#status]
 
-支持的功能：用于拉取的仓库 API、故障转移、熔断、对冲请求、blob 断点续传、令牌和 Basic 认证、管理套接字、配置重载，以及支持还原的 dockerd 配置管理。
-
-暂不支持：推送、本地 blob 缓存、密钥链后端和指标导出。
+镜像源支持令牌和 HTTP Basic 认证。服务运行时可以重载配置，也可以撤销对 Docker 设置的修改。暂不支持推送镜像、本地镜像层缓存、密钥链存储和指标导出。
 
 <span id="环境要求" />
 

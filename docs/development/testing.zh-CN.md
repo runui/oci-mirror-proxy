@@ -1,11 +1,6 @@
----
-title: 测试说明
-description: 运行项目检查，并使用真实二进制执行冒烟测试。
----
+# 测试说明
 
-<span id="运行检查" />
-
-## 运行检查 [#running-checks]
+## 运行检查
 
 执行 `make check` 运行格式检查、vet 和测试（包含竞态检测）。使用 `make fuzz` 运行路径解析模糊测试，也可单独运行配置和目录的模糊测试：
 
@@ -16,9 +11,19 @@ go test ./internal/cli -run '^$' -fuzz FuzzRemoteJSON -fuzztime 30s
 
 如需静态分析，请安装与项目 Go 工具链兼容的 `staticcheck`，再运行 `make staticcheck`。
 
-<span id="手动冒烟测试真实二进制无需-dockerd" />
+## 测试镜像层恢复
 
-## 手动冒烟测试（真实二进制，无需 dockerd） [#manual-smoke-test-real-binary-no-dockerd]
+HTTP 测试会模拟镜像层停顿、拒绝错误的 Range 响应，并在切换后校验 SHA-256 摘要。调度器测试覆盖取消、退避和下游背压。基准测试从内存复制 1 MiB 的镜像层，单独衡量代理开销。
+
+```sh
+go test -race ./internal/app -run 'TestSlowBlobReachesFifthUpstream|TestAdaptiveRecoversAfterResume'
+go test -race ./internal/scheduler -run Adaptive
+go test -run '^$' -bench Adaptive -benchmem ./internal/scheduler
+```
+
+冷拉取使用独立的 Docker 守护进程和空数据目录。固定镜像摘要和平台，传输时记录 `oci-mirror-proxy downloads --json`，对比下载前后的 `status --verbose`，并核对 `docker pull` 返回的摘要。
+
+## 手动冒烟测试（真实二进制，无需 dockerd）
 
 独立运行的模拟仓库提供 `library/hello:latest`，可在没有 Docker 的情况下进行本地检查。启动后，等待 `$D/fake.out` 出现 `url=` 和 `blob=` 行，再执行客户端命令：
 
@@ -35,8 +40,6 @@ curl -i -H 'Range: bytes=0-11' "http://127.0.0.1:24817/v2/library/hello/blobs/$(
 dist/oci-mirror-proxy status --admin-socket $D/admin.sock
 ```
 
-<span id="检查-dockerd-集成" />
+## 检查 dockerd 集成
 
-## 检查 dockerd 集成 [#checking-dockerd-integration]
-
-在运行 dockerd 的 Linux 主机上，按[配置 dockerd](/zh-CN/docs/operations#setting-up-dockerd) 完成接入后，执行 `docker pull hello-world`。Rootless 网络配置见 [Rootless dockerd](/zh-CN/docs/operations#rootless-dockerd)。
+在运行 dockerd 的 Linux 主机上，按[配置 dockerd](https://ocimp.zmide.com/zh-CN/docs/operations/#setting-up-dockerd) 完成接入后，执行 `docker pull hello-world`。Rootless 网络配置见 [Rootless dockerd](https://ocimp.zmide.com/zh-CN/docs/operations/#rootless-dockerd)。

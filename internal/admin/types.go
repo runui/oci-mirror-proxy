@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/runui/oci-mirror-proxy/internal/config"
+	"github.com/runui/oci-mirror-proxy/internal/scheduler"
 	"github.com/runui/oci-mirror-proxy/internal/upstream"
 )
 
@@ -20,6 +21,10 @@ var (
 	ErrConflict = errors.New("already exists")
 	ErrInvalid  = errors.New("invalid configuration")
 )
+
+type Downloads struct {
+	Downloads []scheduler.DownloadInfo `json:"downloads"`
+}
 
 // Status is the response of GET /v1/status.
 type Status struct {

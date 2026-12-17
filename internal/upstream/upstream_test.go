@@ -44,10 +44,10 @@ func TestBreakerLifecycle(t *testing.T) {
 	if b.State() != HalfOpen {
 		t.Fatalf("state after cooldown = %v, want half-open", b.State())
 	}
-	if !b.Allow() {
+	if !b.available() || !b.Allow() {
 		t.Fatal("first request after cooldown must be the probe")
 	}
-	if b.Allow() {
+	if b.available() || b.Allow() {
 		t.Fatal("only one probe may be in flight in half-open state")
 	}
 	b.Failure() // failed probe reopens immediately
@@ -125,6 +125,37 @@ func TestEndpointPathPrefixAndMethod(t *testing.T) {
 	}
 	if gotMethod != http.MethodHead {
 		t.Fatalf("upstream saw method %q, want HEAD", gotMethod)
+	}
+}
+
+func TestRateLimitHonorsRetryAfter(t *testing.T) {
+	for _, header := range []string{"2", time.Unix(1003, 0).UTC().Format(http.TimeFormat)} {
+		clock := &fakeClock{t: time.Unix(1000, 900000000)}
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", header)
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(s.Close)
+		e := newTestEndpoint(t, config.Upstream{URL: s.URL}, 3)
+		e.now = clock.now
+		resp, err := getManifest(t, e, "library/test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		clock.advance(1500 * time.Millisecond)
+		if _, err := getManifest(t, e, "library/test"); !errors.Is(err, scheduler.ErrSkipped) {
+			t.Fatalf("early retry for %q: %v", header, err)
+		}
+		clock.advance(time.Second)
+		resp, err = getManifest(t, e, "library/test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if status := e.Status(); status.Requests != 2 || status.Failures != 2 {
+			t.Fatalf("rate limit counted as extra attempt: %+v", status)
+		}
 	}
 }
 

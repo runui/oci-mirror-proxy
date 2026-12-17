@@ -33,6 +33,12 @@ func (c *Client) Status() (Status, error) {
 	return out, err
 }
 
+func (c *Client) Downloads() (Downloads, error) {
+	var out Downloads
+	err := c.do(http.MethodGet, "/v1/downloads", nil, &out)
+	return out, err
+}
+
 // ListUpstreams fetches the upstreams of one registry.
 func (c *Client) ListUpstreams(alias string) ([]UpstreamSpec, error) {
 	var out []UpstreamSpec

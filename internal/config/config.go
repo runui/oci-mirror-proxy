@@ -73,13 +73,17 @@ type Registry struct {
 	Upstreams []Upstream `yaml:"upstreams"`
 }
 
-// Adaptive enables experimental throughput-aware blob failover.
+// Adaptive controls throughput-aware blob failover.
 type Adaptive struct {
-	Enabled           bool          `yaml:"enabled"`
-	Window            time.Duration `yaml:"window"`
-	MinBytesPerSecond int64         `yaml:"min_bytes_per_second"`
-	ProbeTimeout      time.Duration `yaml:"probe_timeout"`
-	MaxSwitches       int           `yaml:"max_switches"`
+	Enabled             bool          `yaml:"enabled"`
+	Window              time.Duration `yaml:"window"`
+	MinBytesPerSecond   int64         `yaml:"min_bytes_per_second"`
+	ProbeTimeout        time.Duration `yaml:"probe_timeout"`
+	MaxSwitches         int           `yaml:"max_switches"`
+	MaxParallel         int           `yaml:"max_parallel"`
+	ReprobeInterval     time.Duration `yaml:"reprobe_interval,omitempty"`
+	StallTimeout        time.Duration `yaml:"stall_timeout,omitempty"`
+	PreferFastUpstreams bool          `yaml:"prefer_fast_upstreams,omitempty"`
 }
 
 // Race controls hedged requests for a registry.
@@ -166,6 +170,9 @@ func (r *Registry) applyDefaults(alias string) {
 	}
 	if r.Adaptive.MaxSwitches == 0 {
 		r.Adaptive.MaxSwitches = 3
+	}
+	if r.Adaptive.MaxParallel == 0 {
+		r.Adaptive.MaxParallel = 1
 	}
 	if r.Origin == "" {
 		r.Origin = defaultOrigin(alias)
@@ -270,6 +277,9 @@ func validateRegistry(alias string, r Registry) error {
 	wrap := func(err error) error { return fmt.Errorf("registry %s: %w", alias, err) }
 	if r.Adaptive.Enabled && (r.Adaptive.Window <= 0 || r.Adaptive.MinBytesPerSecond <= 0 || r.Adaptive.ProbeTimeout <= 0 || r.Adaptive.MaxSwitches < 1) {
 		errs = append(errs, wrap(errors.New("adaptive window, min_bytes_per_second, probe_timeout and max_switches must be positive")))
+	}
+	if r.Adaptive.MaxParallel < 0 || r.Adaptive.ReprobeInterval < 0 || r.Adaptive.StallTimeout < 0 {
+		errs = append(errs, wrap(errors.New("adaptive max_parallel, reprobe_interval and stall_timeout cannot be negative")))
 	}
 
 	if !ociapi.ValidAlias(alias) {

@@ -67,12 +67,14 @@ func (h Hedged) Execute(ctx context.Context, req Request, cands []Candidate) (*R
 		select {
 		case a := <-results:
 			inFlight--
-			if a.err == nil && Acceptable(a.resp) {
+			if a.err == nil && req.accepts(a.resp) {
+				a.resp.Source = cands[a.idx]
 				debug(ctx, "upstream selected", candidateAttrs(cands[a.idx])...)
 				cancelExcept(cancels, a.idx)
 				go drain(results, inFlight)
 				return AttachCancel(a.resp, cancels[a.idx]), nil
 			}
+			cancels[a.idx]()
 			if errors.Is(a.err, ErrSkipped) {
 				// Not a real attempt: move on without recording a failure.
 				if next < len(cands) {
@@ -80,7 +82,7 @@ func (h Hedged) Execute(ctx context.Context, req Request, cands []Candidate) (*R
 				}
 				continue
 			}
-			failures = append(failures, newFailure(a.id, a.resp, a.err))
+			failures = append(failures, req.failure(a.id, a.resp, a.err))
 			discard(a.resp)
 			if next < len(cands) {
 				launch() // fast fail: do not wait for the hedge timer

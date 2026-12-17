@@ -30,6 +30,9 @@ type Request struct {
 	// ClientHost prevents delegating back to this proxy even when it is exposed
 	// through a public hostname. It is not an authorization or reachability hint.
 	ClientHost string
+	// Resume is set only for proxy-initiated recovery of a committed stream.
+	Resume   *ResumeRange
+	Download *Download
 }
 
 // Result distinguishes a fetched response from a verified blob handoff without
@@ -38,6 +41,7 @@ type Request struct {
 type Result struct {
 	*http.Response
 	redirect string
+	Source   Candidate
 }
 
 func Stream(resp *http.Response) *Result {
@@ -99,6 +103,10 @@ func Acceptable(resp *Result) bool {
 	return resp != nil && resp.Response != nil && (resp.StatusCode/100 == 2 || resp.redirect != "")
 }
 
+func (r Request) accepts(resp *Result) bool {
+	return Acceptable(resp) && (r.Resume == nil || r.Resume.Valid(resp))
+}
+
 // Failure records why one candidate did not answer.
 type Failure struct {
 	Candidate string
@@ -145,13 +153,24 @@ func (e *Exhausted) AllNotFound() bool {
 	return true
 }
 
-func newFailure(id string, resp *Result, err error) Failure {
+// Record exclusions on the selection goroutine. A hedged worker may outlive
+// selection and must never mutate the reader's per-layer probe history.
+func (r Request) failure(id string, resp *Result, err error) Failure {
 	// Exhausted is also logged by outer middleware. Strip URL wrappers here,
 	// not just in debug tracing, so signed CDN capabilities cannot leak when
 	// every candidate fails before a response is available.
 	f := Failure{Candidate: id, Err: withoutURL(err)}
 	if resp != nil {
 		f.Status = resp.StatusCode
+		miss := f.Status == http.StatusForbidden || f.Status == http.StatusNotFound
+		badRange := r.Resume != nil && (Acceptable(resp) || f.Status == http.StatusRequestedRangeNotSatisfiable)
+		if err == nil && r.Download != nil && (miss || badRange) {
+			h := &r.Download.probes
+			if h.states == nil {
+				h.states = make(map[string]probeState)
+			}
+			h.states[id] = probeState{blocked: true}
+		}
 	}
 	return f
 }
@@ -159,11 +178,13 @@ func newFailure(id string, resp *Result, err error) Failure {
 // URL wrappers include signed CDN capabilities. All error logging paths,
 // including adaptive probes, must use only the underlying transport cause.
 func withoutURL(err error) error {
-	var urlErr *url.Error
-	for errors.As(err, &urlErr) {
+	for {
+		urlErr, ok := errors.AsType[*url.Error](err)
+		if !ok {
+			return err
+		}
 		err = urlErr.Err
 	}
-	return err
 }
 
 // discard releases a response that will not be used. It is nil-safe.

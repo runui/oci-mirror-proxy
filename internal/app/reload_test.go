@@ -80,6 +80,10 @@ func TestReloadPinsSlowBlobAndItsResumeCandidates(t *testing.T) {
 	if resumes.Load() != 0 {
 		t.Fatal("reload itself triggered a resume")
 	}
+	active := svc.Downloads().Downloads
+	if len(active) != 1 || active[0].Transferred != int64(first) || active[0].Total != int64(len(payload)) || active[0].Upstream != primary.URL || active[0].Attempts != 0 {
+		t.Fatalf("in-flight request lost across reload: %+v", active)
+	}
 	next, err := client.Get(base + blobPath)
 	if err != nil {
 		t.Fatal(err)

@@ -110,9 +110,8 @@ docker compose down
 
 ## 本地构建 [#local-builds]
 
-运行测试并构建本地镜像：
+在仓库根目录执行以下命令，构建本地镜像。
 
 ```sh
-docker build --target test .
 docker build -t oci-mirror-proxy:local --build-arg VERSION=dev .
 ```
